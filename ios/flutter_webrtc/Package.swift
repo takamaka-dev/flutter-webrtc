@@ -26,7 +26,7 @@ let package = Package(
         //
         // NEVER the stock webrtc-sdk/Specs binary here: it has no RTCSFrame*, so FlutterSFrame.m compiles to the
         // fail-closed `sframe-unavailable` and an app built with Flutter's SwiftPM integration ON (the default
-        // since Flutter 3.3x; the wallet app since its release 36) can place no call.
+        // from Flutter 3.44, see README; the wallet app since its release 36) can place no call.
         // The product stays named "WebRTC": livekit_client depends on .product(name: "WebRTC", package:
         // "flutter_webrtc"), so the app links ONE copy, ours.
         //
