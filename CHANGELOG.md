@@ -2,6 +2,16 @@
 # Changelog
 
 
+## Takamaka fork
+
+Changes carried by the Takamaka fork on top of the upstream releases below.
+
+[unreleased] - 2026-11-24
+
+* [Android] fix(ANR): `getUserMedia` no longer freezes the app when the camera fails to open. `CameraEventsHandler.waitForCameraOpen` spun on the main thread (`Thread.sleep(1)` over a non-volatile state, no timeout) and missed an `onCameraError` followed by `onCameraClosed` in the same millisecond (a refused open: CameraService «access restricted», -13), so the UI thread hung forever. The waits are now event-driven (lock + `wait`/`notifyAll`), bounded (3 s) and return a result. ERROR, CLOSED and DISCONNECTED end the open wait as a failure. The camera open and close now run on a background camera thread, and the outcome is posted back to the main thread. A failed or timed-out open releases the capturer and fails `getUserMedia` with the same error as a missing camera (`getUserMedia(): Failed to create new track.`).
+
+## Upstream
+
 [1.6.2+hotfix.4] - 2026-10-07
 
 * [Darwin] fix(crash): do not dereference a freed video renderer from the first frame callback. Disposing a renderer while frames are in flight no longer crashes with `EXC_BAD_ACCESS` in `-[FlutterRTCVideoRenderer renderFrame:]` (#2190).
