@@ -80,8 +80,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import io.flutter.plugin.common.MethodChannel.Result;
 
@@ -1023,6 +1025,11 @@ public class GetUserMediaImpl {
             }
 
             @Override
+            public boolean drainCameraThread(long timeoutMs) throws InterruptedException {
+                return drainCameraThreadOf(surfaceTextureHelper, timeoutMs);
+            }
+
+            @Override
             public void dispose() {
                 // The capturer stops feeding the source before the helper and the source are disposed.
                 disposeQuietly("capturer", videoCapturer::dispose);
@@ -1066,6 +1073,24 @@ public class GetUserMediaImpl {
             }
         }
         throw new IllegalStateException("camera " + cameraName + " is not registered");
+    }
+
+    /**
+     * Worker thread (review N1): waits, at most {@code timeoutMs}, for a marker posted to the camera thread (the
+     * SurfaceTextureHelper's handler, which is CameraCapturer's cameraThreadHandler). stopCapture() posted the
+     * session stop there before it returned, and the session stop closes the device synchronously, so once the
+     * marker has run the device is closed and the helper can be disposed without dropping the stop.
+     */
+    static boolean drainCameraThreadOf(@Nullable SurfaceTextureHelper helper, long timeoutMs)
+            throws InterruptedException {
+        if (helper == null) {
+            return true;
+        }
+        final CountDownLatch drained = new CountDownLatch(1);
+        if (!helper.getHandler().post(drained::countDown)) {
+            return true; // the looper is gone: nothing queued on it can run anymore
+        }
+        return drained.await(timeoutMs, TimeUnit.MILLISECONDS);
     }
 
     private static void disposeQuietly(String what, Runnable dispose) {
@@ -1241,7 +1266,8 @@ public class GetUserMediaImpl {
             if (info.cameraEventsHandler != null) {
                 // Camera: stopCapture + the bounded wait for onCameraClosed + dispose run on the camera executor
                 // (serial, so a getUserMedia issued right after this waits for the close), never on main.
-                info.cameraEventsHandler.closeAsync(cameraExecutor, capturer::stopCapture, dispose);
+                info.cameraEventsHandler.closeAsync(cameraExecutor, capturer::stopCapture,
+                        timeoutMs -> drainCameraThreadOf(helper, timeoutMs), dispose);
             } else {
                 // Screen capture: no camera events to wait for; stopped inline as before.
                 try {

@@ -64,6 +64,8 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
     private CameraState openOutcome = null;
     /** How many ERROR / CLOSED / DISCONNECTED events have arrived. */
     private long closeEvents = 0;
+    /** How many CLOSED events have arrived. */
+    private long closedEvents = 0;
     /** An ERROR / DISCONNECTED arrived after the last OPENING / OPENED: no session can be up. */
     private boolean failedSinceOpening = false;
 
@@ -130,50 +132,80 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
     }
 
     /**
-     * Worker thread only. Runs {@code stop} (stopCapture) and then waits, at most the close bound, for a close
-     * event that arrives AFTER this call started, so the session stop that stopCapture() queued on the camera
-     * thread has really run before the caller disposes the SurfaceTextureHelper (whose dispose quits that thread
-     * and would drop the queued stop, leaving the camera device open). A stale CLOSED from a failed open attempt
-     * does not count. Returns at once when no session can be up: ERROR / DISCONNECTED (the final failure) came
-     * before the call.
+     * Worker thread only. Runs {@code stop} (stopCapture) and then makes sure the session stop that stopCapture()
+     * queued on the camera thread has really run before the caller disposes the SurfaceTextureHelper (whose
+     * dispose quits that thread and would drop the queued stop, leaving the camera device open).
+     *
+     * <p>With a {@code drain} (production: a marker posted to the SurfaceTextureHelper's handler, see
+     * {@link CameraThreadDrain}) the guarantee is ORDERING, not events: stopCapture() posts the session stop
+     * before it returns, Camera2Session/Camera1Session.stop() close the device synchronously on that thread, so
+     * once the marker has run the device is closed, whatever events arrived meanwhile. Events are only logged.
+     *
+     * <p>Without a drain (fallback): waits for a CLOSED that arrives AFTER this call started. An ERROR during the
+     * stop does not end the wait: CameraCapturer's own 10 s open timeout sends onCameraError while stopCapture is
+     * still waiting for the open, and the session may come up after it (review N1). A stale CLOSED of a failed
+     * open attempt does not count. Returns at once when no session can be up: the final ERROR / DISCONNECTED
+     * came before the call.
      */
-    WaitResult stopAndAwaitClosed(StopAction stop) throws InterruptedException {
-        final long eventsBefore;
+    WaitResult stopAndAwaitClosed(StopAction stop, CameraThreadDrain drain) throws InterruptedException {
+        final long closedBefore;
         final boolean noSession;
         synchronized (lock) {
-            eventsBefore = closeEvents;
+            closedBefore = closedEvents;
             noSession = state == CameraState.ERROR || state == CameraState.DISCONNECTED
                     || (state == CameraState.CLOSED && failedSinceOpening);
         }
         stop.stop();
+        if (drain != null) {
+            if (!drain.drain(closeTimeoutMs)) {
+                Log.w(TAG, "CameraEventsHandler.stopAndAwaitClosed: the camera thread did not drain within "
+                        + closeTimeoutMs + " ms (state=" + getState() + ")");
+                return WaitResult.TIMED_OUT;
+            }
+            Log.d(TAG, "CameraEventsHandler.stopAndAwaitClosed: camera thread drained (state=" + getState() + ")");
+            return WaitResult.CLOSED;
+        }
         if (noSession) {
             return WaitResult.FAILED;
         }
         final long deadline = System.nanoTime() + closeTimeoutMs * 1_000_000L;
         synchronized (lock) {
-            while (closeEvents == eventsBefore) {
+            while (closedEvents == closedBefore) {
                 if (!waitUntil(deadline)) {
                     Log.w(TAG, "CameraEventsHandler.stopAndAwaitClosed: no close within " + closeTimeoutMs
                             + " ms (state=" + state + ")");
                     return WaitResult.TIMED_OUT;
                 }
             }
-            return state == CameraState.CLOSED ? WaitResult.CLOSED : WaitResult.FAILED;
+            return WaitResult.CLOSED;
         }
+    }
+
+    /** The event-only form ({@code drain} = null): tests and callers without a camera-thread handle. */
+    WaitResult stopAndAwaitClosed(StopAction stop) throws InterruptedException {
+        return stopAndAwaitClosed(stop, null);
+    }
+
+    /**
+     * Runs a marker after everything already queued on the camera thread and waits for it, at most
+     * {@code timeoutMs}. True once the marker ran (or the thread is gone, so nothing queued can run anymore).
+     */
+    interface CameraThreadDrain {
+        boolean drain(long timeoutMs) throws InterruptedException;
     }
 
     /**
      * Non-blocking close: on {@code worker}, {@link #stopAndAwaitClosed} (a timeout is logged) and then
      * {@code dispose}, always. The calling thread returns at once.
      */
-    void closeAsync(Executor worker, final StopAction stop, final Runnable dispose) {
-        worker.execute(() -> closeNow(stop, dispose));
+    void closeAsync(Executor worker, final StopAction stop, final CameraThreadDrain drain, final Runnable dispose) {
+        worker.execute(() -> closeNow(stop, drain, dispose));
     }
 
     /** Worker thread only: the body of {@link #closeAsync}. Never throws. */
-    void closeNow(StopAction stop, Runnable dispose) {
+    void closeNow(StopAction stop, CameraThreadDrain drain, Runnable dispose) {
         try {
-            if (stopAndAwaitClosed(stop) == WaitResult.TIMED_OUT) {
+            if (stopAndAwaitClosed(stop, drain) == WaitResult.TIMED_OUT) {
                 Log.w(TAG, "CameraEventsHandler.closeNow: close not confirmed in time, disposing anyway");
             }
         } catch (InterruptedException e) {
@@ -234,6 +266,7 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
                     break;
                 case CLOSED:
                     closeEvents++;
+                    closedEvents++;
                     break;
                 default:
                     break;

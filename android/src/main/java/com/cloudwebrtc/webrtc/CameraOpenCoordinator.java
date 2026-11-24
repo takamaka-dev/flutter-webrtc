@@ -55,6 +55,13 @@ final class CameraOpenCoordinator<T> {
         /** Camera thread: stopCapture. */
         void stop() throws InterruptedException;
 
+        /**
+         * Worker thread: waits, at most {@code timeoutMs}, until everything already queued on the capturer's
+         * camera thread (the session stop that stopCapture queued) has run. See
+         * {@link CameraEventsHandler.CameraThreadDrain}.
+         */
+        boolean drainCameraThread(long timeoutMs) throws InterruptedException;
+
         /** Camera thread: dispose the capturer, its SurfaceTextureHelper and its VideoSource. */
         void dispose();
     }
@@ -184,7 +191,7 @@ final class CameraOpenCoordinator<T> {
         boolean released = false;
         if (result != CameraEventsHandler.WaitResult.OPENED || p.cancelled) {
             // Release here, before the camera thread takes its next task: the stop is confirmed before the dispose.
-            p.events.closeNow(p.camera::stop, () -> disposeQuietly(p.camera));
+            p.events.closeNow(p.camera::stop, p.camera::drainCameraThread, () -> disposeQuietly(p.camera));
             released = true;
         }
         final CameraEventsHandler.WaitResult outcome = result;
@@ -247,7 +254,7 @@ final class CameraOpenCoordinator<T> {
 
     private void releaseLater(PendingOpen p) {
         final Camera camera = p.camera;
-        p.events.closeAsync(cameraThread, camera::stop, () -> disposeQuietly(camera));
+        p.events.closeAsync(cameraThread, camera::stop, camera::drainCameraThread, () -> disposeQuietly(camera));
     }
 
     private void onWatchdog(PendingOpen p) {

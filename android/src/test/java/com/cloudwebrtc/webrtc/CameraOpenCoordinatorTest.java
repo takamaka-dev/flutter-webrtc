@@ -148,8 +148,16 @@ public class CameraOpenCoordinatorTest {
         volatile long openAfterMs = -1;
         /** After start: the final failure (ERROR then CLOSED) after this many ms (-1: never). */
         volatile long failAfterMs = -1;
+        /** stop(): CameraCapturer's own 10 s open timeout sends onCameraError while stopCapture waits (N1). */
+        volatile boolean timeoutErrorDuringStop;
         volatile boolean sessionUp;
         volatile CountDownLatch opening;
+        /** The capturer's camera thread (the SurfaceTextureHelper's looper); dispose quits it, dropping queued work. */
+        final ExecutorService cameraLooper = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "fake-camera-looper");
+            t.setDaemon(true);
+            return t;
+        });
 
         FakeCamera(CameraEventsHandler events) {
             this.events = events;
@@ -183,13 +191,21 @@ public class CameraOpenCoordinatorTest {
         @Override
         public void stop() throws InterruptedException {
             log.add("stop");
+            if (timeoutErrorDuringStop) {
+                events.onCameraError("Camera failed to start within timeout.");
+            }
             CountDownLatch o = opening;
             if (o != null) {
                 o.await(5, TimeUnit.SECONDS); // stopCapture waits while the session is opening
             }
             if (sessionUp) {
-                // The session stop is queued on the camera thread and ends with onCameraClosed.
-                later(50, () -> {
+                // The session stop is queued at the tail of the camera thread and ends with onCameraClosed.
+                cameraLooper.execute(() -> {
+                    try {
+                        Thread.sleep(50); // CameraDevice.close() in the HAL
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                     sessionUp = false;
                     log.add("session-closed");
                     events.onCameraClosed();
@@ -198,8 +214,17 @@ public class CameraOpenCoordinatorTest {
         }
 
         @Override
+        public boolean drainCameraThread(long timeoutMs) throws InterruptedException {
+            CountDownLatch marker = new CountDownLatch(1);
+            cameraLooper.execute(marker::countDown);
+            return marker.await(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+
+        @Override
         public void dispose() {
             log.add("dispose");
+            // SurfaceTextureHelper.dispose quits the looper: whatever is still queued on it never runs.
+            cameraLooper.shutdownNow();
             disposed.countDown();
         }
 
@@ -279,6 +304,25 @@ public class CameraOpenCoordinatorTest {
         // stop() was entered at the timeout and waited for the open (stopCapture waits on sessionOpening).
         assertEquals(Arrays.asList("start", "stop", "session-up", "session-closed", "dispose"), cam.log);
         assertFalse(order.contains("register"));
+        assertEquals(1, reply.replies.size());
+    }
+
+    /**
+     * N1: as above, but CameraCapturer's own open timeout sends onCameraError while stopCapture waits, before the
+     * session comes up. The release must still let the queued session stop run before the dispose.
+     */
+    @Test(timeout = 15_000)
+    public void aTimeoutErrorDuringTheStopDoesNotLetTheDisposeDropTheSessionStop() throws Exception {
+        CameraOpenCoordinator<String> c = coordinator(REPLY_TIMEOUT_MS);
+        FakeCamera cam = new FakeCamera(events(OPEN_BOUND_MS));
+        cam.openAfterMs = OPEN_BOUND_MS + 200;
+        cam.timeoutErrorDuringStop = true;
+        RecordingReply reply = new RecordingReply("r1");
+        onMain(() -> c.open("cam", cam.events, cam, registrar("primary"), reply));
+        cam.awaitDisposed();
+        assertEquals("fail", reply.awaitReply());
+        settle(100);
+        assertEquals(Arrays.asList("start", "stop", "session-up", "session-closed", "dispose"), cam.log);
         assertEquals(1, reply.replies.size());
     }
 

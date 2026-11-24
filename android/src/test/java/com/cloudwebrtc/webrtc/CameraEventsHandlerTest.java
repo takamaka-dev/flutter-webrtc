@@ -247,13 +247,78 @@ public class CameraEventsHandlerTest {
     }
 
     @Test(timeout = 10_000)
-    public void stopEndsOnAFinalFailureThatArrivesWhileStopping() throws Exception {
+    public void stopEndsOnTheCloseThatFollowsAFinalFailureWhileStopping() throws Exception {
         CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
         h.onCameraOpening("1");
         long start = System.nanoTime();
-        // stopCapture waits for the open, whose last attempt fails: ERROR is sent before stopCapture returns.
-        assertEquals(WaitResult.FAILED, h.stopAndAwaitClosed(() -> h.onCameraError("in use")));
+        // stopCapture waits for the open, whose last attempt fails: Camera2Session.reportError closes the device
+        // (onCameraClosed follows) and ERROR is sent before stopCapture returns.
+        assertEquals(WaitResult.CLOSED, h.stopAndAwaitClosed(() -> {
+            h.onCameraError("in use");
+            fireLater(20, h::onCameraClosed);
+        }));
         assertTrue(elapsedMs(start) < LONG_BOUND_MS / 2);
+    }
+
+    // Review N1 (83's probe, kept as the regression test): CameraCapturer's own 10 s open timeout sends
+    // onCameraError while stopCapture is still waiting on sessionOpening; the session then comes up, stopCapture
+    // queues its stop. That ERROR must not end the close wait.
+    @Test(timeout = 10_000)
+    public void reviewerProbeTimeoutErrorDuringStopThenSessionUp() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        h.onCameraOpening("1");
+        AtomicBoolean closed = new AtomicBoolean();
+        WaitResult r = h.stopAndAwaitClosed(() -> {
+            h.onCameraError("Camera failed to start within timeout.");
+            fireLater(100, () -> {
+                closed.set(true);
+                h.onCameraClosed();
+            });
+        });
+        assertTrue("returned (" + r + ") before the queued session stop ran", closed.get());
+    }
+
+    /** N1, the production form: a camera thread (single-thread executor) and a drain marker posted to it. */
+    @Test(timeout = 10_000)
+    public void drainRunsAfterTheSessionStopQueuedByStopWhateverTheEvents() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        h.onCameraOpening("1");
+        ExecutorService cameraThread = Executors.newSingleThreadExecutor();
+        AtomicBoolean sessionStopped = new AtomicBoolean();
+        try {
+            WaitResult r = h.stopAndAwaitClosed(() -> {
+                // The 10 s timeout ERROR, then the session comes up and stopCapture queues its stop.
+                h.onCameraError("Camera failed to start within timeout.");
+                cameraThread.execute(() -> {
+                    try {
+                        Thread.sleep(100); // CameraDevice.close() in the HAL
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    sessionStopped.set(true);
+                });
+            }, timeoutMs -> {
+                CountDownLatch marker = new CountDownLatch(1);
+                cameraThread.execute(marker::countDown);
+                return marker.await(timeoutMs, TimeUnit.MILLISECONDS);
+            });
+            assertEquals(WaitResult.CLOSED, r);
+            assertTrue("returned before the queued session stop ran", sessionStopped.get());
+        } finally {
+            cameraThread.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void aDrainThatDoesNotRunInTimeIsATimeout() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS);
+        h.onFirstFrameAvailable();
+        long start = System.nanoTime();
+        assertEquals(WaitResult.TIMED_OUT, h.stopAndAwaitClosed(() -> { }, timeoutMs -> {
+            Thread.sleep(timeoutMs);
+            return false;
+        }));
+        assertTrue(elapsedMs(start) >= SHORT_BOUND_MS);
     }
 
     @Test(timeout = 10_000)
@@ -276,7 +341,7 @@ public class CameraEventsHandlerTest {
             CountDownLatch disposed = new CountDownLatch(1);
             AtomicReference<CameraEventsHandler.CameraState> stateAtDispose = new AtomicReference<>();
             long start = System.nanoTime();
-            h.closeAsync(worker, () -> fireLater(100, h::onCameraClosed), () -> {
+            h.closeAsync(worker, () -> fireLater(100, h::onCameraClosed), null, () -> {
                 stateAtDispose.set(h.getState());
                 disposed.countDown();
             });
@@ -288,7 +353,7 @@ public class CameraEventsHandlerTest {
             CameraEventsHandler silent = new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS);
             silent.onFirstFrameAvailable();
             CountDownLatch disposedAnyway = new CountDownLatch(1);
-            silent.closeAsync(worker, () -> { }, disposedAnyway::countDown);
+            silent.closeAsync(worker, () -> { }, null, disposedAnyway::countDown);
             assertTrue(disposedAnyway.await(5, TimeUnit.SECONDS));
 
             // stopCapture throws: dispose still runs.
@@ -296,7 +361,7 @@ public class CameraEventsHandlerTest {
             CountDownLatch disposedAfterThrow = new CountDownLatch(1);
             throwing.closeAsync(worker, () -> {
                 throw new InterruptedException("stop interrupted");
-            }, disposedAfterThrow::countDown);
+            }, null, disposedAfterThrow::countDown);
             assertTrue(disposedAfterThrow.await(5, TimeUnit.SECONDS));
 
             // dispose throws: swallowed (an uncaught worker exception would kill the app), worker keeps going.
@@ -309,7 +374,7 @@ public class CameraEventsHandlerTest {
             try {
                 CameraEventsHandler bad = new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS);
                 bad.onCameraClosed();
-                bad.closeAsync(watched, () -> { }, () -> {
+                bad.closeAsync(watched, () -> { }, null, () -> {
                     throw new IllegalStateException("already disposed");
                 });
                 CountDownLatch next = new CountDownLatch(1);
