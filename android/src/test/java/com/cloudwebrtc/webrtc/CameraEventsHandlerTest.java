@@ -1,7 +1,6 @@
 package com.cloudwebrtc.webrtc;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 
 import com.cloudwebrtc.webrtc.CameraEventsHandler.WaitResult;
@@ -12,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -72,14 +72,58 @@ public class CameraEventsHandlerTest {
     }
 
     @Test(timeout = 10_000)
-    public void closedOrDisconnectedAloneIsAFailedOpen() throws Exception {
-        CameraEventsHandler closed = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
-        fireLater(20, closed::onCameraClosed);
-        assertEquals(WaitResult.FAILED, closed.waitForCameraOpen());
-
+    public void disconnectedAloneIsAFailedOpen() throws Exception {
         CameraEventsHandler disconnected = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
         fireLater(20, disconnected::onCameraDisconnected);
         assertEquals(WaitResult.FAILED, disconnected.waitForCameraOpen());
+    }
+
+    /** F2: each failed attempt of CameraCapturer's 3-attempt open retry ends with CLOSED; it must not fail the open. */
+    @Test(timeout = 10_000)
+    public void closedAloneKeepsWaitingAndTimesOutAtTheBound() throws Exception {
+        CameraEventsHandler closed = new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS);
+        fireLater(20, () -> {
+            closed.onCameraOpening("1");
+            closed.onCameraClosed();
+        });
+        long start = System.nanoTime();
+        assertEquals(WaitResult.TIMED_OUT, closed.waitForCameraOpen());
+        assertTrue(elapsedMs(start) >= SHORT_BOUND_MS);
+    }
+
+    /** F2: attempt 1 fails (CLOSED), the capturer's retry succeeds. */
+    @Test(timeout = 10_000)
+    public void closedThenOpenedIsOpened() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        Thread camera = fireLater(20, () -> {
+            h.onCameraOpening("1");
+            h.onCameraClosed();
+            try {
+                Thread.sleep(100); // OPEN_CAMERA_DELAY_MS stand-in
+            } catch (InterruptedException e) {
+                return;
+            }
+            h.onCameraOpening("1");
+            h.onFirstFrameAvailable();
+        });
+        assertEquals(WaitResult.OPENED, h.waitForCameraOpen());
+        camera.join();
+    }
+
+    /** F2: after a retried attempt the final failure still fails at once, also when CLOSED follows it. */
+    @Test(timeout = 10_000)
+    public void closedThenErrorThenClosedFailsPromptly() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        fireLater(20, () -> {
+            h.onCameraOpening("1");
+            h.onCameraClosed();
+            h.onCameraOpening("1");
+            h.onCameraError("CameraService: access restricted (-13)");
+            h.onCameraClosed();
+        });
+        long start = System.nanoTime();
+        assertEquals(WaitResult.FAILED, h.waitForCameraOpen());
+        assertTrue(elapsedMs(start) < LONG_BOUND_MS / 2);
     }
 
     @Test(timeout = 10_000)
@@ -156,104 +200,71 @@ public class CameraEventsHandlerTest {
         assertTrue(elapsedMs(start) >= SHORT_BOUND_MS);
     }
 
-    // ---- Non-blocking paths used by GetUserMediaImpl: the calling (main) thread never waits. ----
-
-    /** Stands in for the main-thread Handler: records the delivering thread and the result. */
-    private static final class Delivery {
-        final CountDownLatch done = new CountDownLatch(1);
-        final AtomicReference<WaitResult> result = new AtomicReference<>();
-        final AtomicReference<Thread> thread = new AtomicReference<>();
-        final ExecutorService main = Executors.newSingleThreadExecutor();
-
-        CameraEventsHandler.OpenCallback callback() {
-            return r -> {
-                thread.set(Thread.currentThread());
-                result.set(r);
-                done.countDown();
-            };
-        }
-    }
+    // ---- stopAndAwaitClosed (F1): the session stop that stopCapture queues must have run before the dispose. ----
 
     @Test(timeout = 10_000)
-    public void openAsyncReturnsBeforeTheCameraOpensAndDeliversOnTheMainExecutor() throws Exception {
+    public void stopWaitsForTheCloseQueuedByStop() throws Exception {
         CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        Delivery d = new Delivery();
-        AtomicReference<Thread> startThread = new AtomicReference<>();
-        CountDownLatch release = new CountDownLatch(1);
-        try {
-            long start = System.nanoTime();
-            h.openAsync(worker, d.main, () -> {
-                startThread.set(Thread.currentThread());
-                // The camera opens only once the caller has returned: proof that the caller did not wait.
-                new Thread(() -> {
-                    try {
-                        release.await();
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                    h.onCameraOpening("1");
-                    h.onFirstFrameAvailable();
-                }).start();
-            }, d.callback());
-            long callerMs = elapsedMs(start);
-            assertEquals("delivered before the camera opened", 1, d.done.getCount());
-            assertTrue("the caller blocked " + callerMs + " ms", callerMs < 500);
-            release.countDown();
-
-            assertTrue(d.done.await(5, TimeUnit.SECONDS));
-            assertEquals(WaitResult.OPENED, d.result.get());
-            assertNotSame(Thread.currentThread(), startThread.get());
-            assertNotSame(Thread.currentThread(), d.thread.get());
-            assertNotSame("delivered on the worker, not the main executor", startThread.get(), d.thread.get());
-        } finally {
-            worker.shutdownNow();
-            d.main.shutdownNow();
-        }
+        h.onCameraOpening("1");
+        h.onFirstFrameAvailable();
+        AtomicBoolean closed = new AtomicBoolean();
+        WaitResult r = h.stopAndAwaitClosed(() -> fireLater(100, () -> {
+            closed.set(true);
+            h.onCameraClosed();
+        }));
+        assertEquals(WaitResult.CLOSED, r);
+        assertTrue("returned before the queued close ran", closed.get());
     }
 
     @Test(timeout = 10_000)
-    public void openAsyncDeliversFailedForErrorThenClosed() throws Exception {
+    public void staleClosedOfAFailedAttemptDoesNotEndTheStopWait() throws Exception {
         CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        Delivery d = new Delivery();
-        try {
-            long start = System.nanoTime();
-            h.openAsync(worker, d.main, () -> fireLater(20, () -> {
-                h.onCameraError("CameraService: access restricted (-13)");
-                h.onCameraClosed();
-            }), d.callback());
-            assertTrue(d.done.await(5, TimeUnit.SECONDS));
-            assertEquals(WaitResult.FAILED, d.result.get());
-            assertTrue(elapsedMs(start) < LONG_BOUND_MS / 2);
-        } finally {
-            worker.shutdownNow();
-            d.main.shutdownNow();
-        }
+        // Attempt 1 failed (CLOSED); the retry is still opening when the open wait timed out.
+        h.onCameraOpening("1");
+        h.onCameraClosed();
+        h.onCameraOpening("1");
+        AtomicBoolean closed = new AtomicBoolean();
+        // stopCapture: the retry's session comes up, then its stop runs later on the camera thread.
+        WaitResult r = h.stopAndAwaitClosed(() -> fireLater(100, () -> {
+            closed.set(true);
+            h.onCameraClosed();
+        }));
+        assertEquals(WaitResult.CLOSED, r);
+        assertTrue("the stale CLOSED ended the wait", closed.get());
     }
 
     @Test(timeout = 10_000)
-    public void openAsyncDeliversTimedOutAndAThrowingStartAsFailed() throws Exception {
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        try {
-            Delivery silent = new Delivery();
-            new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS)
-                    .openAsync(worker, silent.main, () -> { }, silent.callback());
-            assertTrue(silent.done.await(5, TimeUnit.SECONDS));
-            assertEquals(WaitResult.TIMED_OUT, silent.result.get());
-            silent.main.shutdownNow();
-
-            Delivery throwing = new Delivery();
-            new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS).openAsync(worker, throwing.main, () -> {
-                throw new IllegalStateException("capturer disposed");
-            }, throwing.callback());
-            assertTrue(throwing.done.await(5, TimeUnit.SECONDS));
-            assertEquals(WaitResult.FAILED, throwing.result.get());
-            throwing.main.shutdownNow();
-        } finally {
-            worker.shutdownNow();
-        }
+    public void stopReturnsAtOnceAfterTheFinalFailure() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        h.onCameraOpening("1");
+        h.onCameraError("refused");
+        h.onCameraClosed();
+        AtomicBoolean stopped = new AtomicBoolean();
+        long start = System.nanoTime();
+        assertEquals(WaitResult.FAILED, h.stopAndAwaitClosed(() -> stopped.set(true)));
+        assertTrue(stopped.get());
+        assertTrue(elapsedMs(start) < LONG_BOUND_MS / 2);
     }
+
+    @Test(timeout = 10_000)
+    public void stopEndsOnAFinalFailureThatArrivesWhileStopping() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(LONG_BOUND_MS, LONG_BOUND_MS);
+        h.onCameraOpening("1");
+        long start = System.nanoTime();
+        // stopCapture waits for the open, whose last attempt fails: ERROR is sent before stopCapture returns.
+        assertEquals(WaitResult.FAILED, h.stopAndAwaitClosed(() -> h.onCameraError("in use")));
+        assertTrue(elapsedMs(start) < LONG_BOUND_MS / 2);
+    }
+
+    @Test(timeout = 10_000)
+    public void stopTimesOutWhenNoCloseComes() throws Exception {
+        CameraEventsHandler h = new CameraEventsHandler(SHORT_BOUND_MS, SHORT_BOUND_MS);
+        h.onFirstFrameAvailable();
+        long start = System.nanoTime();
+        assertEquals(WaitResult.TIMED_OUT, h.stopAndAwaitClosed(() -> { }));
+        assertTrue(elapsedMs(start) >= SHORT_BOUND_MS);
+    }
+
 
     @Test(timeout = 10_000)
     public void closeAsyncReturnsAtOnceAndDisposesAfterTheCloseOrTheBound() throws Exception {

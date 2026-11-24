@@ -124,6 +124,17 @@ public class GetUserMediaImpl {
     });
     /** Camera outcomes come back here: plugin state and MethodChannel results stay on the main thread. */
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /**
+     * The in-flight camera opens (main thread): one session per camera, exactly one reply per request, a reply
+     * watchdog of {@link CameraOpenCoordinator#DEFAULT_REPLY_TIMEOUT_MS} from enqueue.
+     */
+    private final CameraOpenCoordinator<ConstraintsMap> cameraOpens = new CameraOpenCoordinator<>(
+            cameraExecutor, mainHandler::post,
+            (task, delayMs) -> {
+                mainHandler.postDelayed(task, delayMs);
+                return () -> mainHandler.removeCallbacks(task);
+            },
+            CameraOpenCoordinator.DEFAULT_REPLY_TIMEOUT_MS);
 
     static final int minAPILevel = Build.VERSION_CODES.LOLLIPOP;
 
@@ -394,7 +405,11 @@ public class GetUserMediaImpl {
         return null;
     }
 
-    private ConstraintsMap getUserAudio(ConstraintsMap constraints, MediaStream stream) {
+    /**
+     * @param audioSourceOut receives the created AudioSource (index 0), so a getUserMedia that fails later can
+     *                       dispose it.
+     */
+    private ConstraintsMap getUserAudio(ConstraintsMap constraints, MediaStream stream, AudioSource[] audioSourceOut) {
         AudioSwitchManager.instance.start();
         MediaConstraints audioConstraints = new MediaConstraints();
         String deviceId = null;
@@ -410,6 +425,7 @@ public class GetUserMediaImpl {
         String trackId = stateProvider.getNextTrackUUID();
         PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();
         AudioSource audioSource = pcFactory.createAudioSource(audioConstraints);
+        audioSourceOut[0] = audioSource;
         AudioTrack track = pcFactory.createAudioTrack(trackId, audioSource);
         stream.addTrack(track);
 
@@ -642,39 +658,64 @@ public class GetUserMediaImpl {
             MediaStream mediaStream,
             List<String> grantedPermissions) {
         final ConstraintsMap[] trackParams = new ConstraintsMap[2];
+        final AudioSource[] audioSource = new AudioSource[1];
+        // Exactly one reply, whatever throws where (a second reply would throw "Reply already submitted").
+        final OnceResult once = new OnceResult(result);
 
-        // If we fail to create either, destroy the other one and fail.
-        if (grantedPermissions.contains(PERMISSION_AUDIO)
-                && (trackParams[0] = getUserAudio(constraints, mediaStream)) == null) {
-            failGetUserMedia(mediaStream, result);
-            return;
-        }
-        if (!grantedPermissions.contains(PERMISSION_VIDEO)) {
-            completeGetUserMedia(trackParams, mediaStream, result);
-            return;
-        }
-        // The camera opens asynchronously: the callback runs on the main thread once the first frame has
-        // arrived, the open failed or the bound expired; the main thread never waits for the camera.
-        getUserVideo(constraints, mediaStream, videoParams -> {
-            if (videoParams == null) {
-                failGetUserMedia(mediaStream, result);
+        try {
+            // If we fail to create either, destroy the other one and fail.
+            if (grantedPermissions.contains(PERMISSION_AUDIO)
+                    && (trackParams[0] = getUserAudio(constraints, mediaStream, audioSource)) == null) {
+                failGetUserMedia(mediaStream, audioSource[0], once);
                 return;
             }
-            trackParams[1] = videoParams;
-            completeGetUserMedia(trackParams, mediaStream, result);
-        });
-    }
-
-    /** Disposes the tracks already created and reports the getUserMedia failure to Dart. */
-    private void failGetUserMedia(MediaStream mediaStream, Result result) {
-        for (MediaStreamTrack track : mediaStream.audioTracks) {
-            if (track != null) {
-                track.dispose();
+            if (!grantedPermissions.contains(PERMISSION_VIDEO)) {
+                completeGetUserMedia(trackParams, mediaStream, audioSource[0], once);
+                return;
+            }
+            // The camera opens asynchronously: the callback runs on the main thread once the first frame has
+            // arrived, the open failed or timed out, or the reply watchdog fired; the main thread never waits
+            // for the camera.
+            getUserVideo(constraints, mediaStream, videoParams -> {
+                if (videoParams == null) {
+                    failGetUserMedia(mediaStream, audioSource[0], once);
+                    return;
+                }
+                trackParams[1] = videoParams;
+                completeGetUserMedia(trackParams, mediaStream, audioSource[0], once);
+            });
+        } catch (RuntimeException e) {
+            // On the main thread an uncaught exception crashes the app: report it to Dart instead.
+            Log.e(TAG, "getUserMedia: " + e);
+            if (!once.hasReplied()) {
+                failGetUserMedia(mediaStream, audioSource[0], once);
             }
         }
-        for (MediaStreamTrack track : mediaStream.videoTracks) {
-            if (track != null) {
-                track.dispose();
+    }
+
+    /**
+     * Releases what this getUserMedia created (the tracks, their local-track entries, the stream, the audio
+     * source) and reports the failure to Dart. Never throws.
+     */
+    private void failGetUserMedia(MediaStream mediaStream, @Nullable AudioSource audioSource, Result result) {
+        try {
+            for (MediaStreamTrack track : new ArrayList<MediaStreamTrack>(mediaStream.audioTracks)) {
+                stateProvider.removeLocalTrack(track.id());
+            }
+            for (MediaStreamTrack track : new ArrayList<MediaStreamTrack>(mediaStream.videoTracks)) {
+                stateProvider.removeLocalTrack(track.id());
+                removeVideoCapturer(track.id());
+            }
+            // Disposes the tracks it holds, then the stream (the stream was never registered).
+            mediaStream.dispose();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "getUserMedia: releasing the failed stream: " + e);
+        }
+        if (audioSource != null) {
+            try {
+                audioSource.dispose();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "getUserMedia: disposing the audio source: " + e);
             }
         }
         // XXX The following does not follow the getUserMedia() algorithm
@@ -684,30 +725,78 @@ public class GetUserMediaImpl {
         resultError("getUserMedia", "Failed to create new track.", result);
     }
 
-    private void completeGetUserMedia(ConstraintsMap[] trackParams, MediaStream mediaStream, Result result) {
-        ConstraintsArray audioTracks = new ConstraintsArray();
-        ConstraintsArray videoTracks = new ConstraintsArray();
-        ConstraintsMap successResult = new ConstraintsMap();
+    private void completeGetUserMedia(ConstraintsMap[] trackParams, MediaStream mediaStream,
+            @Nullable AudioSource audioSource, Result result) {
+        final Map<String, Object> reply;
+        try {
+            ConstraintsArray audioTracks = new ConstraintsArray();
+            ConstraintsArray videoTracks = new ConstraintsArray();
+            ConstraintsMap successResult = new ConstraintsMap();
 
-        for (ConstraintsMap trackParam : trackParams) {
-            if (trackParam == null) {
-                continue;
+            for (ConstraintsMap trackParam : trackParams) {
+                if (trackParam == null) {
+                    continue;
+                }
+                if (trackParam.getString("kind").equals("audio")) {
+                    audioTracks.pushMap(trackParam);
+                } else {
+                    videoTracks.pushMap(trackParam);
+                }
             }
-            if (trackParam.getString("kind").equals("audio")) {
-                audioTracks.pushMap(trackParam);
-            } else {
-                videoTracks.pushMap(trackParam);
-            }
+
+            String streamId = mediaStream.getId();
+            Log.d(TAG, "MediaStream id: " + streamId);
+
+            successResult.putString("streamId", streamId);
+            successResult.putArray("audioTracks", audioTracks.toArrayList());
+            successResult.putArray("videoTracks", videoTracks.toArrayList());
+            reply = successResult.toMap();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "getUserMedia: building the reply: " + e);
+            failGetUserMedia(mediaStream, audioSource, result);
+            return;
+        }
+        // Registered last: nothing after this can fail and leave a registered, disposed stream behind.
+        stateProvider.putLocalStream(mediaStream.getId(), mediaStream);
+        result.success(reply);
+    }
+
+    /** A MethodChannel result that forwards only the first reply; later ones are logged, never thrown. */
+    private static final class OnceResult implements Result {
+        private final Result delegate;
+        private boolean replied;
+
+        OnceResult(Result delegate) {
+            this.delegate = delegate;
         }
 
-        String streamId = mediaStream.getId();
-        Log.d(TAG, "MediaStream id: " + streamId);
-        stateProvider.putLocalStream(streamId, mediaStream);
+        boolean hasReplied() {
+            return replied;
+        }
 
-        successResult.putString("streamId", streamId);
-        successResult.putArray("audioTracks", audioTracks.toArrayList());
-        successResult.putArray("videoTracks", videoTracks.toArrayList());
-        result.success(successResult.toMap());
+        private boolean first(String what) {
+            if (replied) {
+                Log.e(TAG, "getUserMedia: dropped a second reply (" + what + ")");
+                return false;
+            }
+            replied = true;
+            return true;
+        }
+
+        @Override
+        public void success(@Nullable Object value) {
+            if (first("success")) delegate.success(value);
+        }
+
+        @Override
+        public void error(String code, @Nullable String message, @Nullable Object details) {
+            if (first("error " + message)) delegate.error(code, message, details);
+        }
+
+        @Override
+        public void notImplemented() {
+            if (first("notImplemented")) delegate.notImplemented();
+        }
     }
 
     private boolean isFacing = true;
@@ -828,13 +917,25 @@ public class GetUserMediaImpl {
         CameraEventsHandler cameraEventsHandler = new CameraEventsHandler();
         Pair<String, VideoCapturer> result = createVideoCapturer(cameraEnumerator, isFacing, deviceId, cameraEventsHandler);
 
-        if (result == null) {
+        if (result == null || result.second == null) {
             callback.onVideoTrack(null);
             return;
         }
 
         deviceId = result.first;
-        VideoCapturer videoCapturer = result.second;
+        final VideoCapturer videoCapturer = result.second;
+
+        // The same camera is still opening for another getUserMedia (its capturer is registered only once the
+        // first frame arrives, so the loop above cannot see it): wait for that open and share its track, or fail
+        // with it. Never a second Camera2 session on one device (see the comment above).
+        final String cameraName = deviceId;
+        if (cameraOpens.joinIfOpening(cameraName, () -> shareOpenedCamera(cameraName, mediaStream),
+                videoReply(callback))) {
+            Log.w(TAG, "getUserMedia(video): camera " + cameraName + " is opening for another request, sharing it");
+            // Never initialised nor started: nothing to stop.
+            cameraExecutor.execute(() -> disposeQuietly("unused capturer", videoCapturer::dispose));
+            return;
+        }
 
         if (facingMode == null && cameraEnumerator.isFrontFacing(deviceId)) {
             facingMode = "user";
@@ -905,103 +1006,129 @@ public class GetUserMediaImpl {
         info.cameraEventsHandler = cameraEventsHandler;
         info.videoSource = videoSource;
         info.facingMode = facingMode;
-        final String openedDeviceId = deviceId;
         final String openedFacingMode = facingMode;
-        // The open runs on the camera executor and the outcome comes back on the main thread. A refused open
-        // (ERROR then CLOSED), a disconnect or no first frame within the bound fails getUserMedia through the
-        // same path as a missing camera ("Failed to create new track."), never a hang.
-        cameraEventsHandler.openAsync(cameraExecutor, mainHandler::post,
-                () -> videoCapturer.startCapture(targetWidth, targetHeight, targetFps),
-                opened -> {
-                    if (opened != CameraEventsHandler.WaitResult.OPENED) {
-                        Log.e(TAG, "getUserMedia(video): camera " + openedDeviceId + " did not open (" + opened
-                                + "), releasing the capturer");
-                        releaseUnopenedCamera(videoCapturer, surfaceTextureHelper, videoSource);
-                        callback.onVideoTrack(null);
-                        return;
-                    }
-                    ConstraintsMap trackParams;
-                    try {
-                        trackParams = registerOpenedCamera(info, surfaceTextureHelper, pcFactory, videoSource,
-                                mediaStream, openedDeviceId, openedFacingMode, targetWidth, targetHeight, targetFps);
-                    } catch (RuntimeException e) {
-                        // E.g. the factory was disposed while the camera was opening.
-                        Log.e(TAG, "getUserMedia(video): could not create the track after the camera opened: " + e);
-                        releaseUnopenedCamera(videoCapturer, surfaceTextureHelper, videoSource);
-                        trackParams = null;
-                    }
-                    callback.onVideoTrack(trackParams);
+        // The open runs on the camera thread and the outcome comes back on the main thread (CameraOpenCoordinator).
+        // A refused open (ERROR), a disconnect, no first frame within the bound or the reply watchdog fails
+        // getUserMedia through the same path as a missing camera ("Failed to create new track."), never a hang;
+        // the capturer is then released with its session stop confirmed before the dispose.
+        CameraOpenCoordinator.Camera camera = new CameraOpenCoordinator.Camera() {
+            @Override
+            public void start() {
+                videoCapturer.startCapture(targetWidth, targetHeight, targetFps);
+            }
+
+            @Override
+            public void stop() throws InterruptedException {
+                videoCapturer.stopCapture();
+            }
+
+            @Override
+            public void dispose() {
+                // The capturer stops feeding the source before the helper and the source are disposed.
+                disposeQuietly("capturer", videoCapturer::dispose);
+                disposeQuietly("texture helper", () -> {
+                    surfaceTextureHelper.stopListening();
+                    surfaceTextureHelper.dispose();
                 });
+                disposeQuietly("video source", videoSource::dispose);
+                Log.d(TAG, "getUserMedia(video): released camera " + cameraName);
+            }
+        };
+        cameraOpens.open(cameraName, cameraEventsHandler, camera,
+                () -> registerOpenedCamera(info, surfaceTextureHelper, pcFactory, videoSource, mediaStream,
+                        cameraName, openedFacingMode, targetWidth, targetHeight, targetFps),
+                videoReply(callback));
     }
 
-    /** Main thread, after a successful open: creates the track and registers the capturer. */
+    /** Adapts a coordinator reply to the getUserVideo callback (null = failure). */
+    private static CameraOpenCoordinator.Reply<ConstraintsMap> videoReply(final VideoTrackCallback callback) {
+        return new CameraOpenCoordinator.Reply<ConstraintsMap>() {
+            @Override
+            public void success(ConstraintsMap value) {
+                callback.onVideoTrack(value);
+            }
+
+            @Override
+            public void failure(String message) {
+                Log.e(TAG, "getUserMedia(video): " + message);
+                callback.onVideoTrack(null);
+            }
+        };
+    }
+
+    /** Main thread: a track for a request that waited on another request's open of {@code cameraName}. */
+    private ConstraintsMap shareOpenedCamera(String cameraName, MediaStream mediaStream) {
+        for (Map.Entry<String, VideoCapturerInfoEx> entry : mVideoCapturers.entrySet()) {
+            VideoCapturerInfoEx existing = entry.getValue();
+            if (!existing.isScreenCapture && existing.primaryTrackId == null && existing.videoSource != null
+                    && cameraName.equals(existing.cameraName)) {
+                return buildSharedVideoTrack(existing, entry.getKey(), mediaStream);
+            }
+        }
+        throw new IllegalStateException("camera " + cameraName + " is not registered");
+    }
+
+    private static void disposeQuietly(String what, Runnable dispose) {
+        try {
+            dispose.run();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "getUserMedia(video): disposing the " + what + " failed: " + e);
+        }
+    }
+
+    /** Main thread, engine detach: in-flight camera opens fail now and are released when they finish. */
+    void dispose() {
+        cameraOpens.dispose();
+    }
+
+    /**
+     * Main thread, after a successful open: creates the track and registers the capturer. Registers LAST, so a
+     * throw leaves no map entry behind (a later removeVideoCapturer would double-dispose the released capturer).
+     */
     private ConstraintsMap registerOpenedCamera(VideoCapturerInfoEx info, SurfaceTextureHelper surfaceTextureHelper,
             PeerConnectionFactory pcFactory, VideoSource videoSource, MediaStream mediaStream, String deviceId,
             String facingMode, int targetWidth, int targetHeight, int targetFps) {
         String trackId = stateProvider.getNextTrackUUID();
         VideoTrack track = pcFactory.createVideoTrack(trackId, videoSource);
 
+        final LocalVideoTrack localVideoTrack;
+        final ConstraintsMap trackParams = new ConstraintsMap();
+        try {
+            trackParams.putBoolean("enabled", track.enabled());
+            trackParams.putString("id", trackId);
+            trackParams.putString("kind", "video");
+            trackParams.putString("label", trackId);
+            trackParams.putString("readyState", track.state().toString());
+            trackParams.putBoolean("remote", false);
+
+            ConstraintsMap settings = new ConstraintsMap();
+            settings.putString("deviceId", deviceId);
+            settings.putString("kind", "videoinput");
+            settings.putInt("width", info.width);
+            settings.putInt("height", info.height);
+            settings.putInt("frameRate", info.fps);
+            if (facingMode != null) settings.putString("facingMode", facingMode);
+            trackParams.putMap("settings", settings.toMap());
+
+            mediaStream.addTrack(track);
+            localVideoTrack = new LocalVideoTrack(track);
+            videoSource.setVideoProcessor(localVideoTrack);
+        } catch (RuntimeException e) {
+            disposeQuietly("unregistered track", () -> {
+                mediaStream.removeTrack(track);
+                videoSource.setVideoProcessor(null);
+                track.dispose();
+            });
+            throw e;
+        }
+
+        // Nothing below throws.
+        stateProvider.putLocalTrack(trackId, localVideoTrack);
         mVideoCapturers.put(trackId, info);
         mSurfaceTextureHelpers.put(trackId, surfaceTextureHelper);
 
         Log.d(TAG, "Target: " + targetWidth + "x" + targetHeight + "@" + targetFps + ", Actual: " + info.width + "x" + info.height + "@" + info.fps);
-
-        mediaStream.addTrack(track);
-
-        LocalVideoTrack localVideoTrack = new LocalVideoTrack(track);
-        videoSource.setVideoProcessor(localVideoTrack);
-
-        stateProvider.putLocalTrack(track.id(),localVideoTrack);
-
-        ConstraintsMap trackParams = new ConstraintsMap();
-
-        trackParams.putBoolean("enabled", track.enabled());
-        trackParams.putString("id", track.id());
-        trackParams.putString("kind", "video");
-        trackParams.putString("label", track.id());
-        trackParams.putString("readyState", track.state().toString());
-        trackParams.putBoolean("remote", false);
-
-        ConstraintsMap settings = new ConstraintsMap();
-        settings.putString("deviceId", deviceId);
-        settings.putString("kind", "videoinput");
-        settings.putInt("width", info.width);
-        settings.putInt("height", info.height);
-        settings.putInt("frameRate", info.fps);
-        if (facingMode != null) settings.putString("facingMode", facingMode);
-        trackParams.putMap("settings", settings.toMap());
-
         return trackParams;
-    }
-
-    /**
-     * Releases a camera capturer whose open failed or timed out; it was never registered, so nothing else
-     * references it. Runs on {@link #cameraExecutor}: CameraCapturer.stopCapture()/dispose() block while the
-     * session is still opening (the timed-out case), which must not happen on the main thread. Order matters: the
-     * capturer stops feeding the source before the helper and the source are disposed.
-     */
-    private void releaseUnopenedCamera(final VideoCapturer capturer,
-            final SurfaceTextureHelper surfaceTextureHelper, final VideoSource videoSource) {
-        cameraExecutor.execute(() -> {
-            try {
-                capturer.stopCapture();
-            } catch (InterruptedException e) {
-                // The capturer may still be running: leak the source rather than free it under the camera.
-                Log.w(TAG, "releaseUnopenedCamera: interrupted, the capturer is left undisposed");
-                return;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "releaseUnopenedCamera: stopCapture failed: " + e);
-            }
-            try {
-                capturer.dispose();
-                surfaceTextureHelper.stopListening();
-                surfaceTextureHelper.dispose();
-                videoSource.dispose();
-            } catch (RuntimeException e) {
-                Log.w(TAG, "releaseUnopenedCamera: dispose failed: " + e);
-            }
-            Log.d(TAG, "releaseUnopenedCamera: done");
-        });
     }
 
     /**
@@ -1024,11 +1151,8 @@ public class GetUserMediaImpl {
         sharedInfo.capturer = null;
         sharedInfo.videoSource = primary.videoSource;
         sharedInfo.primaryTrackId = primaryTrackId;
-        mVideoCapturers.put(trackId, sharedInfo);
 
         VideoTrack track = pcFactory.createVideoTrack(trackId, primary.videoSource);
-        mediaStream.addTrack(track);
-        stateProvider.putLocalTrack(track.id(), new LocalVideoTrack(track));
 
         // TODO: extract into a helper method - same block (enabled, id, kind, label, readyState, remote) repeated in getUserAudio() and getUserVideo()
         ConstraintsMap trackParams = new ConstraintsMap();
@@ -1048,6 +1172,11 @@ public class GetUserMediaImpl {
         settings.putInt("frameRate", primary.fps);
         if (primary.facingMode != null) settings.putString("facingMode", primary.facingMode);
         trackParams.putMap("settings", settings.toMap());
+
+        // Registered last, so a throw above leaves no entry behind.
+        mediaStream.addTrack(track);
+        stateProvider.putLocalTrack(trackId, new LocalVideoTrack(track));
+        mVideoCapturers.put(trackId, sharedInfo);
 
         Log.d(TAG, "buildSharedVideoTrack: created shared track " + trackId
                 + " from primary " + primaryTrackId);

@@ -24,6 +24,9 @@ public interface StateProvider {
 
   LocalTrack getLocalTrack(String trackId);
 
+  /** Unregisters a local track without disposing it (a getUserMedia that failed disposes it itself). */
+  LocalTrack removeLocalTrack(String trackId);
+
   void onRemoteTrackAdded(
       String peerConnectionId, String streamId, MediaStreamTrack track);
 

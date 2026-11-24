@@ -8,7 +8,14 @@ Changes carried by the Takamaka fork on top of the upstream releases below.
 
 [unreleased] - 2026-11-24
 
-* [Android] fix(ANR): `getUserMedia` no longer freezes the app when the camera fails to open. `CameraEventsHandler.waitForCameraOpen` spun on the main thread (`Thread.sleep(1)` over a non-volatile state, no timeout) and missed an `onCameraError` followed by `onCameraClosed` in the same millisecond (a refused open: CameraService «access restricted», -13), so the UI thread hung forever. The waits are now event-driven (lock + `wait`/`notifyAll`), bounded (3 s) and return a result. ERROR, CLOSED and DISCONNECTED end the open wait as a failure. The camera open and close now run on a background camera thread, and the outcome is posted back to the main thread. A failed or timed-out open releases the capturer and fails `getUserMedia` with the same error as a missing camera (`getUserMedia(): Failed to create new track.`).
+* [Android] fix(ANR): `getUserMedia` no longer freezes the app when the camera fails to open. `CameraEventsHandler.waitForCameraOpen` spun on the main thread (`Thread.sleep(1)` over a non-volatile state, no timeout) and missed an `onCameraError` followed by `onCameraClosed` in the same millisecond (a refused open: CameraService «access restricted», -13), so the UI thread hung forever. The waits are now event-driven (lock + `wait`/`notifyAll`), bounded (3 s) and return a result. ERROR and DISCONNECTED end the open wait as a failure. CLOSED does not, because libwebrtc sends it after each failed attempt of its 3-attempt open retry. The camera open and close now run on a background camera thread, and the outcome is posted back to the main thread. A failed or timed-out open releases the capturer and fails `getUserMedia` with the same error as a missing camera (`getUserMedia(): Failed to create new track.`).
+* [Android] fix(camera): review follow-ups to the ANR fix.
+  * A released camera's session stop is confirmed before its SurfaceTextureHelper is disposed. Before, the dispose could drop the queued stop and leave the camera device open.
+  * A second `getUserMedia` for a camera that is still opening waits for that open and shares its track. It no longer starts a second Camera2 session on the same device.
+  * A 9 s reply watchdog per `getUserMedia(video)` fails the request if the camera thread is wedged. A start that has not run yet is skipped, and a camera that opens after the watchdog fired is released, never registered.
+  * Every `getUserMedia` replies exactly once. An exception on the main thread becomes a MethodChannel error instead of a crash.
+  * A failed `getUserMedia` releases its stream, audio source and local-track entries.
+  * An engine detach fails the in-flight opens and releases their cameras.
 
 ## Upstream
 

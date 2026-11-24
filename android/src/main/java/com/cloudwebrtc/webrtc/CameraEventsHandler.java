@@ -7,15 +7,20 @@ import org.webrtc.CameraVideoCapturer;
 import java.util.concurrent.Executor;
 
 /**
- * Tracks the camera events of ONE capturer (one handler per {@code createCapturer}) and lets the caller wait,
+ * Tracks the camera events of ONE capturer (one handler per {@code createCapturer}) and lets a worker thread wait,
  * with a bound, for the camera to open or to close.
  *
  * <p>The callbacks arrive on the camera thread. The blocking waits are for a worker thread only:
- * {@code GetUserMediaImpl} goes through {@link #openAsync} / {@link #closeAsync}, so the Android main thread
- * (= Flutter's UI thread in the host apps) never waits for the camera. Every state change happens under {@link #lock} and wakes the waiters, so no event can be missed
- * between two polls: the old implementation slept 1 ms between non-volatile reads, missed an ERROR that was
- * followed by CLOSED in the same millisecond (a refused camera open: CameraService «access restricted») and
- * spun on the main thread forever (ANR).
+ * {@code GetUserMediaImpl} goes through {@link CameraOpenCoordinator} and {@link #closeAsync}, so the Android main
+ * thread (= Flutter's UI thread in the host apps) never waits for the camera. Every state change happens under
+ * {@link #lock} and wakes the waiters, so no event can be missed between two polls: the old implementation slept
+ * 1 ms between non-volatile reads, missed an ERROR that was followed by CLOSED in the same millisecond (a refused
+ * camera open: CameraService «access restricted») and spun on the main thread forever (ANR).
+ *
+ * <p>What libwebrtc's CameraCapturer sends (tkm.10, read with javap): every failed attempt of its built-in
+ * 3-attempt open retry ends with onCameraClosed; onCameraError / onCameraDisconnected come only with the FINAL
+ * failure, from inside its state lock, so a stopCapture() that was waiting for the open returns after them;
+ * onFirstFrameAvailable comes with the first frame of a session.
  */
 class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
     public enum CameraState {
@@ -32,9 +37,9 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
     public enum WaitResult {
         /** {@link #waitForCameraOpen}: the first frame arrived. */
         OPENED,
-        /** {@link #waitForCameraClosed}: the camera reported closed. */
+        /** The close waits: the camera reported closed. */
         CLOSED,
-        /** The camera reported ERROR / DISCONNECTED (or, for the open wait, CLOSED) instead. */
+        /** The camera reported ERROR / DISCONNECTED instead. */
         FAILED,
         /** No outcome within the bound (or the waiting thread was interrupted). */
         TIMED_OUT
@@ -52,10 +57,15 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
 
     // Guarded by lock.
     private CameraState state = CameraState.NEW;
-    /** The first terminal open outcome (OPENED, ERROR, CLOSED or DISCONNECTED); sticky, first one wins. */
+    /**
+     * The open outcome: the first of OPENED, ERROR, DISCONNECTED; sticky, first one wins. CLOSED is not an
+     * outcome: it also ends each failed attempt of the capturer's open retry.
+     */
     private CameraState openOutcome = null;
     /** How many ERROR / CLOSED / DISCONNECTED events have arrived. */
     private long closeEvents = 0;
+    /** An ERROR / DISCONNECTED arrived after the last OPENING / OPENED: no session can be up. */
+    private boolean failedSinceOpening = false;
 
     CameraEventsHandler() {
         this(DEFAULT_OPEN_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS);
@@ -74,9 +84,10 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
     }
 
     /**
-     * Waits, at most the open bound, for the first frame. ERROR, CLOSED and DISCONNECTED end the wait as
-     * {@link WaitResult#FAILED}; the first terminal event wins, so ERROR followed at once by CLOSED is still a
-     * failure, and an event that arrived before this call is not missed.
+     * Waits, at most the open bound, for the first frame. ERROR and DISCONNECTED (the capturer's final failure)
+     * end the wait as {@link WaitResult#FAILED}; the first outcome wins, so ERROR followed at once by CLOSED is
+     * still a failure, and an outcome that arrived before this call is not missed. CLOSED alone keeps waiting:
+     * the capturer may be retrying the open.
      */
     public WaitResult waitForCameraOpen() {
         Log.d(TAG, "CameraEventsHandler.waitForCameraOpen");
@@ -118,57 +129,65 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
         }
     }
 
-    /** Receives the outcome of {@link #openAsync}. */
-    interface OpenCallback {
-        void onResult(WaitResult result);
-    }
-
     /**
-     * Non-blocking open: runs {@code start} (e.g. {@code startCapture}) and then the bounded
-     * {@link #waitForCameraOpen} on {@code worker}, and hands the outcome to {@code callback} on
-     * {@code deliver} (the main-thread Handler in production). The calling thread returns at once. A
-     * RuntimeException from {@code start} is a {@link WaitResult#FAILED} open.
+     * Worker thread only. Runs {@code stop} (stopCapture) and then waits, at most the close bound, for a close
+     * event that arrives AFTER this call started, so the session stop that stopCapture() queued on the camera
+     * thread has really run before the caller disposes the SurfaceTextureHelper (whose dispose quits that thread
+     * and would drop the queued stop, leaving the camera device open). A stale CLOSED from a failed open attempt
+     * does not count. Returns at once when no session can be up: ERROR / DISCONNECTED (the final failure) came
+     * before the call.
      */
-    void openAsync(Executor worker, final Executor deliver, final Runnable start, final OpenCallback callback) {
-        worker.execute(() -> {
-            WaitResult result;
-            try {
-                start.run();
-                result = waitForCameraOpen();
-            } catch (RuntimeException e) {
-                Log.e(TAG, "CameraEventsHandler.openAsync: start failed: " + e);
-                result = WaitResult.FAILED;
+    WaitResult stopAndAwaitClosed(StopAction stop) throws InterruptedException {
+        final long eventsBefore;
+        final boolean noSession;
+        synchronized (lock) {
+            eventsBefore = closeEvents;
+            noSession = state == CameraState.ERROR || state == CameraState.DISCONNECTED
+                    || (state == CameraState.CLOSED && failedSinceOpening);
+        }
+        stop.stop();
+        if (noSession) {
+            return WaitResult.FAILED;
+        }
+        final long deadline = System.nanoTime() + closeTimeoutMs * 1_000_000L;
+        synchronized (lock) {
+            while (closeEvents == eventsBefore) {
+                if (!waitUntil(deadline)) {
+                    Log.w(TAG, "CameraEventsHandler.stopAndAwaitClosed: no close within " + closeTimeoutMs
+                            + " ms (state=" + state + ")");
+                    return WaitResult.TIMED_OUT;
+                }
             }
-            final WaitResult outcome = result;
-            deliver.execute(() -> callback.onResult(outcome));
-        });
+            return state == CameraState.CLOSED ? WaitResult.CLOSED : WaitResult.FAILED;
+        }
     }
 
     /**
-     * Non-blocking close: runs {@code stop} (e.g. {@code stopCapture}), the bounded
-     * {@link #waitForCameraClosed} (a timeout is logged) and then {@code dispose}, always, on {@code worker}.
-     * The calling thread returns at once.
+     * Non-blocking close: on {@code worker}, {@link #stopAndAwaitClosed} (a timeout is logged) and then
+     * {@code dispose}, always. The calling thread returns at once.
      */
     void closeAsync(Executor worker, final StopAction stop, final Runnable dispose) {
-        worker.execute(() -> {
-            try {
-                stop.stop();
-                if (waitForCameraClosed() == WaitResult.TIMED_OUT) {
-                    Log.w(TAG, "CameraEventsHandler.closeAsync: close not confirmed in time, disposing anyway");
-                }
-            } catch (InterruptedException e) {
-                Log.e(TAG, "CameraEventsHandler.closeAsync: interrupted while stopping the capturer");
-            } catch (RuntimeException e) {
-                Log.e(TAG, "CameraEventsHandler.closeAsync: stop failed: " + e);
-            } finally {
-                try {
-                    dispose.run();
-                } catch (RuntimeException e) {
-                    // An uncaught exception on a worker thread would kill the app.
-                    Log.e(TAG, "CameraEventsHandler.closeAsync: dispose failed: " + e);
-                }
+        worker.execute(() -> closeNow(stop, dispose));
+    }
+
+    /** Worker thread only: the body of {@link #closeAsync}. Never throws. */
+    void closeNow(StopAction stop, Runnable dispose) {
+        try {
+            if (stopAndAwaitClosed(stop) == WaitResult.TIMED_OUT) {
+                Log.w(TAG, "CameraEventsHandler.closeNow: close not confirmed in time, disposing anyway");
             }
-        });
+        } catch (InterruptedException e) {
+            Log.e(TAG, "CameraEventsHandler.closeNow: interrupted while stopping the capturer");
+        } catch (RuntimeException e) {
+            Log.e(TAG, "CameraEventsHandler.closeNow: stop failed: " + e);
+        } finally {
+            try {
+                dispose.run();
+            } catch (RuntimeException e) {
+                // An uncaught exception on a worker thread would kill the app.
+                Log.e(TAG, "CameraEventsHandler.closeNow: dispose failed: " + e);
+            }
+        }
     }
 
     /** {@code VideoCapturer.stopCapture} throws InterruptedException. */
@@ -200,13 +219,20 @@ class CameraEventsHandler implements CameraVideoCapturer.CameraEventsHandler {
         synchronized (lock) {
             state = newState;
             switch (newState) {
+                case OPENING:
+                    failedSinceOpening = false;
+                    break;
                 case OPENED:
+                    failedSinceOpening = false;
                     if (openOutcome == null) openOutcome = newState;
                     break;
                 case ERROR:
-                case CLOSED:
                 case DISCONNECTED:
+                    failedSinceOpening = true;
                     if (openOutcome == null) openOutcome = newState;
+                    closeEvents++;
+                    break;
+                case CLOSED:
                     closeEvents++;
                     break;
                 default:

@@ -193,6 +193,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   }
 
   void dispose() {
+    if (getUserMediaImpl != null) {
+      // In-flight camera opens fail now; a camera that opens later is released, never registered here.
+      getUserMediaImpl.dispose();
+    }
     for (int i = 0; i < renders.size(); i++) {
       FlutterRTCVideoRenderer renderer = renders.valueAt(i);
       if (renderer != null) {
@@ -1629,6 +1633,13 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       localTracks.put(trackId, track);
     }
     return true;
+  }
+
+  @Override
+  public LocalTrack removeLocalTrack(String trackId) {
+    synchronized (localTracks) {
+      return localTracks.remove(trackId);
+    }
   }
 
   @Override
