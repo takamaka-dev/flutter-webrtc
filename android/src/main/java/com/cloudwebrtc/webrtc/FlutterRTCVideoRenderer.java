@@ -11,6 +11,7 @@ import com.cloudwebrtc.webrtc.utils.EglUtils;
 import java.util.List;
 
 import org.webrtc.EglBase;
+import org.webrtc.JniCommon;
 import org.webrtc.MediaStream;
 import org.webrtc.RendererCommon.RendererEvents;
 import org.webrtc.VideoTrack;
@@ -93,10 +94,37 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
     private final SurfaceTextureRenderer surfaceTextureRenderer;
 
     /**
-     * The {@code VideoTrack}, if any, rendered by this {@code FlutterRTCVideoRenderer}.
+     * The {@code VideoTrack}, if any, rendered by this {@code FlutterRTCVideoRenderer}: the wrapper the caller
+     * handed in. It is used for identity comparisons only. The sink is attached to {@link #sinkTrack}.
      */
     private VideoTrack videoTrack;
     private String videoTrackId;
+
+    /**
+     * The wrapper that {@link #surfaceTextureRenderer} is attached to as a sink.
+     *
+     * For a local track ({@code ownerTag} "local") this is {@link #videoTrack} itself, as before.
+     *
+     * For a track of a peer connection this is a wrapper that this renderer owns: a new
+     * {@code org.webrtc.VideoTrack} over the same native track, holding one native reference of its own
+     * (see {@link #newOwnedWrapper}). The reason is the Y2 SIGSEGV (2026-11-27,
+     * app_images/2026-11-27-wallet-2.0.6-audio-99/devices/phase2/Y2-ANALYSIS.md). A remote track's wrapper belongs
+     * to its {@code MediaStream} (or {@code RtpReceiver}). When the track goes away, the signaling thread runs
+     * {@code MediaStream.removeVideoTrack} → {@code VideoTrack.dispose()}, which walks the wrapper's unsynchronized
+     * sink map and frees every native sink. At the same time the main thread can be detaching this renderer
+     * ({@code removeSink} on the same wrapper frees the same native sink). If the two overlap, the sink is freed
+     * twice and the app crashes in {@code VideoTrack.dispose}. With an owned wrapper, this renderer's sink is never
+     * in the stream wrapper's map, so the stream's dispose cannot free it. Only this renderer touches the owned
+     * wrapper, and always on the main thread.
+     *
+     * Reference rule: every owned wrapper is created with exactly one {@code JniCommon.nativeAddRef} and disposed
+     * exactly once ({@code VideoTrack.dispose()} → {@code JniCommon.nativeReleaseRef}), in
+     * {@link #removeRendererFromVideoTrack}. That runs when this renderer switches to another track, is set to
+     * null, or is disposed ({@link #Dispose()}, also from the plugin's own dispose).
+     */
+    private VideoTrack sinkTrack;
+    /** Whether {@link #sinkTrack} is a wrapper owned (and so disposed) by this renderer. */
+    private boolean ownsSinkTrack;
 
     EventChannel eventChannel;
     EventChannel.EventSink eventSink;
@@ -135,14 +163,49 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
      * resources (if rendering is in progress).
      */
     private void removeRendererFromVideoTrack() {
-        if (videoTrack == null) {
+        VideoTrack track = sinkTrack;
+        boolean owned = ownsSinkTrack;
+        sinkTrack = null;
+        ownsSinkTrack = false;
+        if (track == null) {
             return;
         }
         try {
-            videoTrack.removeSink(surfaceTextureRenderer);
+            track.removeSink(surfaceTextureRenderer);
         } catch (IllegalStateException e) {
             Log.w(TAG, "VideoTrack was disposed before its renderer was removed");
         }
+        if (owned) {
+            // Y2: release this renderer's own native reference (see sinkTrack). Nobody else disposes this wrapper.
+            track.dispose();
+        }
+    }
+
+    /**
+     * Y2 (see {@link #sinkTrack}): returns a new wrapper over the native track of {@code track}, holding one native
+     * reference of its own, or null when {@code track} has already been disposed.
+     *
+     * Between reading the pointer and taking the reference, another thread may dispose {@code track}. The native
+     * track still stays alive: the native {@code VideoRtpReceiver} holds the same track for its whole life
+     * ({@code const track_}, pc/video_rtp_receiver.h:155) and adds exactly that pointer to its streams
+     * (video_rtp_receiver.cc:262-276). So dropping the stream wrapper's reference does not free the track while
+     * the receiver lives. On a rebind to the same native track, {@link #setVideoTrack(VideoTrack, boolean)} takes
+     * the new reference before it releases the old one.
+     */
+    private static VideoTrack newOwnedWrapper(VideoTrack track) {
+        final long nativeTrack;
+        try {
+            nativeTrack = track.getNativeVideoTrack();
+        } catch (IllegalStateException e) {
+            return null;
+        }
+        JniCommon.nativeAddRef(nativeTrack);
+        return new VideoTrack(nativeTrack);
+    }
+
+    /** A track handed in with this owner tag comes from a peer connection, not from {@code getUserMedia}. */
+    private static boolean isPeerConnectionOwner(String ownerTag) {
+        return ownerTag != null && !ownerTag.isEmpty() && !"local".equals(ownerTag);
     }
 
     /**
@@ -165,7 +228,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             videoTrack = videoTracks.isEmpty() ? null : videoTracks.get(0);
         }
 
-        setVideoTrack(videoTrack);
+        setVideoTrack(videoTrack, isPeerConnectionOwner(ownerTag));
     }
    /**
      * Sets the {@code MediaStream} to be rendered by this {@code FlutterRTCVideoRenderer}.
@@ -195,7 +258,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             }
         }
 
-        setVideoTrack(videoTrack);
+        setVideoTrack(videoTrack, isPeerConnectionOwner(ownerTag));
     }
 
     /**
@@ -209,29 +272,50 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             VideoTrack videoTrack, String mediaStreamId, String ownerTag) {
         this.mediaStreamId = mediaStreamId;
         this.ownerTag = ownerTag;
-        setVideoTrack(videoTrack);
+        setVideoTrack(videoTrack, isPeerConnectionOwner(ownerTag));
     }
 
     /**
      * Sets the {@code VideoTrack} to be rendered by this {@code FlutterRTCVideoRenderer}.
+     * The sink goes on {@code videoTrack} itself: use it for local tracks (and null) only.
      *
      * @param videoTrack The {@code VideoTrack} to be rendered by this
      *                   {@code FlutterRTCVideoRenderer} or {@code null}.
      */
     public void setVideoTrack(VideoTrack videoTrack) {
+        setVideoTrack(videoTrack, false);
+    }
+
+    /**
+     * @param ownWrapper true for a track of a peer connection: the sink goes on a wrapper owned by this renderer,
+     *                   never on {@code videoTrack} itself (Y2, see {@link #sinkTrack}).
+     */
+    private void setVideoTrack(VideoTrack videoTrack, boolean ownWrapper) {
         VideoTrack oldValue = this.videoTrack;
 
         if (oldValue != videoTrack) {
+            // Y2: take the new reference first, so a rebind to the same native track never lets it drop to zero.
+            VideoTrack newSinkTrack = videoTrack;
+            if (videoTrack != null && ownWrapper) {
+                newSinkTrack = newOwnedWrapper(videoTrack);
+                if (newSinkTrack == null) {
+                    Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, the track was disposed before it could be rendered");
+                    videoTrack = null;
+                }
+            }
+
             if (oldValue != null) {
                 removeRendererFromVideoTrack();
             }
 
             this.videoTrack = videoTrack;
-            this.videoTrackId = videoTrack == null ? null : videoTrack.id();
+            this.sinkTrack = newSinkTrack;
+            this.ownsSinkTrack = ownWrapper && newSinkTrack != null;
+            this.videoTrackId = newSinkTrack == null ? null : newSinkTrack.id();
 
             if (videoTrack != null) {
                 try {
-                    Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, set video track to " + videoTrack.id());
+                    Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, set video track to " + videoTrackId);
                     tryAddRendererToVideoTrack();
                 } catch (Exception e) {
                     Log.e(TAG, "tryAddRendererToVideoTrack " + e);
@@ -247,7 +331,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
      * all preconditions for the start of rendering are met.
      */
     private void tryAddRendererToVideoTrack() throws Exception {
-        if (videoTrack != null) {
+        if (sinkTrack != null) {
             EglBase.Context sharedContext = EglUtils.getRootEglBaseContext();
 
             if (sharedContext == null) {
@@ -262,7 +346,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             surfaceTextureRenderer.init(sharedContext, rendererEvents);
             surfaceTextureRenderer.surfaceCreated(producer);
 
-            videoTrack.addSink(surfaceTextureRenderer);
+            sinkTrack.addSink(surfaceTextureRenderer);
         }
     }
 
