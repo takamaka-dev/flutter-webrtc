@@ -242,6 +242,9 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
      */
     public void setStream(MediaStream mediaStream,String trackId, String ownerTag) {
         VideoTrack videoTrack;
+        // L-1: the id asked for, kept only when that very track was found (a fallback to the first track
+        // answers to its own id, read in setVideoTrack).
+        String requested = null;
         this.mediaStreamId = mediaStream == null ? null : mediaStream.getId();
         this.ownerTag = ownerTag;
         if (mediaStream == null) {
@@ -254,11 +257,12 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             for (VideoTrack track : videoTracks){
                 if (track.id().equals(trackId)){
                     videoTrack = track;
+                    requested = trackId;
                 }
             }
         }
 
-        setVideoTrack(videoTrack, isPeerConnectionOwner(ownerTag));
+        setVideoTrack(videoTrack, isPeerConnectionOwner(ownerTag), requested);
     }
 
     /**
@@ -286,14 +290,43 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
         setVideoTrack(videoTrack, false);
     }
 
+    private void setVideoTrack(VideoTrack videoTrack, boolean ownWrapper) {
+        setVideoTrack(videoTrack, ownWrapper, null);
+    }
+
+    /**
+     * L-1 (Iris §7.219): the id this renderer answers to in {@link #checkVideoTrack} after a bind. The bound
+     * wrapper's id when there is one; otherwise the id that was ASKED for, so a later {@code onRemoteTrackAdded}
+     * for that same track id still finds this renderer and rebinds it (without it, a track disposed between the
+     * request and the ref leaves the renderer black until Dart rebinds). Null only for an explicit unbind (no
+     * track asked for).
+     */
+    static String boundTrackId(String boundId, String requestedId) {
+        return boundId != null ? boundId : requestedId;
+    }
+
+    /** The id of {@code track}, or null when its wrapper is already disposed. */
+    private static String idOrNull(VideoTrack track) {
+        try {
+            return track.id();
+        } catch (IllegalStateException e) {
+            return null;
+        }
+    }
+
     /**
      * @param ownWrapper true for a track of a peer connection: the sink goes on a wrapper owned by this renderer,
      *                   never on {@code videoTrack} itself (Y2, see {@link #sinkTrack}).
+     * @param requestedId the track id the caller asked for, or null: then the input wrapper's own id, read before
+     *                    the ref attempt (L-1, see {@link #boundTrackId}).
      */
-    private void setVideoTrack(VideoTrack videoTrack, boolean ownWrapper) {
+    private void setVideoTrack(VideoTrack videoTrack, boolean ownWrapper, String requestedId) {
         VideoTrack oldValue = this.videoTrack;
 
         if (oldValue != videoTrack) {
+            // L-1: read the id BEFORE the ref attempt (the wrapper may be disposed by then).
+            final String wantedId =
+                    videoTrack == null ? null : (requestedId != null ? requestedId : idOrNull(videoTrack));
             // Y2: take the new reference first, so a rebind to the same native track never lets it drop to zero.
             VideoTrack newSinkTrack = videoTrack;
             if (videoTrack != null && ownWrapper) {
@@ -311,7 +344,7 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             this.videoTrack = videoTrack;
             this.sinkTrack = newSinkTrack;
             this.ownsSinkTrack = ownWrapper && newSinkTrack != null;
-            this.videoTrackId = newSinkTrack == null ? null : newSinkTrack.id();
+            this.videoTrackId = boundTrackId(newSinkTrack == null ? null : newSinkTrack.id(), wantedId);
 
             if (videoTrack != null) {
                 try {

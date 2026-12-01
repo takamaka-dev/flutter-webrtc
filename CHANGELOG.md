@@ -6,6 +6,15 @@
 
 Changes carried by the Takamaka fork on top of the upstream releases below.
 
+[unreleased] - 2026-12-01
+
+* [Android] fix(renderer): L-1 (review of 81bd891). When the remote track is disposed between the request and the renderer's own reference, the renderer now keeps the REQUESTED track id instead of clearing it. A later `onRemoteTrackAdded` for that same id finds the renderer again and rebinds it; before, the renderer stayed black until Dart rebound it. An explicit unbind (no track) still clears the id.
+* [Android] note: L-2 (81bd891, below). Each renderer of a peer-connection track holds its own native reference to the track (the plugin-owned wrapper). A renderer that Dart never disposes therefore keeps the native track, and its source, alive until the engine detaches. Dispose renderers (LiveKit does).
+
+[unreleased] - 2026-11-27
+
+* [Android] fix(crash): 81bd891. A remote `VideoTrack`'s dispose no longer races the renderer's `removeSink` (Y2 SIGSEGV, 2026-11-27): each renderer of a peer-connection track puts its sink on a wrapper it owns, holding its own native reference; local tracks are unchanged.
+
 [unreleased] - 2026-11-24
 
 * [Android] fix(ANR): `getUserMedia` no longer freezes the app when the camera fails to open. `CameraEventsHandler.waitForCameraOpen` spun on the main thread (`Thread.sleep(1)` over a non-volatile state, no timeout) and missed an `onCameraError` followed by `onCameraClosed` in the same millisecond (a refused open: CameraService «access restricted», -13), so the UI thread hung forever. The waits are now event-driven (lock + `wait`/`notifyAll`), bounded (3 s) and return a result. ERROR and DISCONNECTED end the open wait as a failure. CLOSED does not, because libwebrtc sends it after each failed attempt of its 3-attempt open retry. The camera open and close now run on a background camera thread, and the outcome is posted back to the main thread. A failed or timed-out open releases the capturer and fails `getUserMedia` with the same error as a missing camera (`getUserMedia(): Failed to create new track.`).
