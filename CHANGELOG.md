@@ -6,6 +6,10 @@
 
 Changes carried by the Takamaka fork on top of the upstream releases below.
 
+[unreleased] - 2026-12-04
+
+* [Android] fix(renderer): R33 (Iris §7.225 §1, LOW on 3da7a6a). An explicit unbind right after a failed ref now clears the track id too. After a failed ref the renderer has no track but keeps the requested id (L-1). An unbind that follows (`setStream(null, …)` or `setVideoTrack(null)`, for example `videoRendererSetSrcObject` for the same peer connection with a stream that is gone) skipped the whole update, because the old and the new track were both null, so the stale id stayed. A later `onRemoteTrackAdded` for that id could then rebind a renderer that Dart had pointed elsewhere or cleared. Now a null track always clears the id; every transition that involves a track is unchanged. Covered by `RendererNullUnbindTest`, which drives the renderer's real `setTrack` / `setStream` / `setVideoTrack` paths.
+
 [unreleased] - 2026-12-01
 
 * [Android] fix(renderer): L-1 (review of 81bd891). When the remote track is disposed between the request and the renderer's own reference, the renderer now keeps the REQUESTED track id instead of clearing it. A later `onRemoteTrackAdded` for that same id finds the renderer again and rebinds it; before, the renderer stayed black until Dart rebound it. An explicit unbind (no track) still clears the id.

@@ -356,6 +356,11 @@ public class FlutterRTCVideoRenderer implements EventChannel.StreamHandler {
             } else {
                 Log.w(TAG, "FlutterRTCVideoRenderer.setVideoTrack, set video track to null");
             }
+        } else if (videoTrack == null) {
+            // R33 (Iris §7.225 §1): an explicit unbind right after a FAILED ref (videoTrack already null, but L-1
+            // kept the requested id) must still clear the id, or a later onRemoteTrackAdded for it would rebind a
+            // renderer that Dart has since pointed elsewhere or cleared.
+            this.videoTrackId = null;
         }
     }
 
